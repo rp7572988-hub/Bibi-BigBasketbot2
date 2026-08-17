@@ -1,0 +1,278 @@
+import os
+import threading
+import random
+import telebot
+from telebot import types
+from flask import Flask
+from openai import OpenAI
+
+# ================= Configuration =================
+# Environment variables
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+HF_TOKEN = os.environ.get("HF_TOKEN")
+
+if not BOT_TOKEN or not HF_TOKEN:
+    print("WARNING: BOT_TOKEN or HF_TOKEN is not set in Environment Variables!")
+
+# Initialize Bot & Flask
+bot = telebot.TeleBot(BOT_TOKEN)
+app = Flask(__name__)
+
+# Initialize OpenAI Client (using your provided HuggingFace router)
+client = OpenAI(
+    base_url="https://router.huggingface.co/v1",
+    api_key=HF_TOKEN,
+)
+
+# ================= Mock Database =================
+# BigBasket jaisi real prices (in ₹)
+PRODUCTS = {
+    "onion": 45, "potato": 30, "tomato": 60, "milk": 33, 
+    "bread": 40, "eggs": 65, "rice": 120, "dal": 150, "apple": 200
+}
+
+# Coupons & Offers
+COUPONS = {
+    "BBFIRST": {"type": "flat", "value": 50},  # ₹50 flat off
+    "BB20": {"type": "percent", "value": 20},  # 20% off
+    "FREEDEL": {"type": "flat", "value": 0}    # Free delivery (mock)
+}
+
+# User State Database
+# Structure: {chat_id: {'wallet': 100, 'cart': {}, 'address': '', 'order': None}}
+users_db = {}
+
+# ================= Helper Functions =================
+def init_user(chat_id):
+    if chat_id not in users_db:
+        users_db[chat_id] = {'wallet': 100, 'cart': {}, 'address': '', 'order': None}
+
+def charge_app_fee(chat_id):
+    """Har app use/search par ₹2 charge karega"""
+    if users_db[chat_id]['wallet'] >= 2:
+        users_db[chat_id]['wallet'] -= 2
+        return True
+    return False
+
+def get_ai_response(prompt):
+    """Aapka diya hua AI API code"""
+    completion = client.chat.completions.create(
+        model="deepseek-ai/DeepSeek-V4-Flash-0731:novita",
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return completion.choices[0].message.content
+
+# ================= Bot Commands =================
+
+@bot.message_handler(commands=['start', 'help'])
+def send_welcome(message):
+    init_user(message.chat.id)
+    text = (
+        "🟢 **Welcome to BigBasket Bot!** 🟢\n"
+        "(₹100 bonus added to your wallet for testing)\n\n"
+        "📦 **Commands:**\n"
+        "/search <item> - Search products (₹2 charge)\n"
+        "/add <item> - Add item to cart\n"
+        "/cart - View your cart\n"
+        "/coupons - View ongoing offers\n"
+        "/checkout - Apply coupon, add address & order\n"
+        "/rider - View Rider details & Call\n"
+        "/cancel - Cancel your order\n"
+        "/ask <query> - Ask AI for grocery tips (₹2 charge)"
+    )
+    bot.send_message(message.chat.id, text, parse_mode='Markdown')
+
+@bot.message_handler(commands=['search'])
+def search_product(message):
+    chat_id = message.chat.id
+    init_user(chat_id)
+    
+    query = message.text.replace('/search', '').strip().lower()
+    if not query:
+        bot.send_message(chat_id, "Please type item name. Ex: `/search milk`", parse_mode='Markdown')
+        return
+
+    # ₹2 Charge deduction
+    if not charge_app_fee(chat_id):
+        bot.send_message(chat_id, "❌ Aapke wallet mein ₹2 charge ke liye balance nahi hai.")
+        return
+
+    bot.send_message(chat_id, f"🔍 Searching... (₹2 deducted. Wallet: ₹{users_db[chat_id]['wallet']})")
+    
+    results = [f"🛒 {k.capitalize()} - ₹{v}" for k, v in PRODUCTS.items() if query in k]
+    if results:
+        res_text = "✅ **Items Found:**\n" + "\n".join(results) + "\n\nUse `/add item_name` to add to cart."
+        bot.send_message(chat_id, res_text, parse_mode='Markdown')
+    else:
+        bot.send_message(chat_id, "❌ Item not found. Try searching: onion, tomato, milk, bread.")
+
+@bot.message_handler(commands=['add'])
+def add_to_cart(message):
+    chat_id = message.chat.id
+    init_user(chat_id)
+    
+    item = message.text.replace('/add', '').strip().lower()
+    if item in PRODUCTS:
+        users_db[chat_id]['cart'][item] = users_db[chat_id]['cart'].get(item, 0) + 1
+        bot.send_message(chat_id, f"✅ {item.capitalize()} added to cart! Use /cart to view.")
+    else:
+        bot.send_message(chat_id, "❌ Invalid item name.")
+
+@bot.message_handler(commands=['cart'])
+def view_cart(message):
+    chat_id = message.chat.id
+    init_user(chat_id)
+    
+    cart = users_db[chat_id]['cart']
+    if not cart:
+        bot.send_message(chat_id, "🛒 Your cart is empty!")
+        return
+        
+    text = "🛒 **Your Cart:**\n"
+    total = 0
+    for item, qty in cart.items():
+        price = PRODUCTS[item] * qty
+        total += price
+        text += f"- {item.capitalize()} x{qty}: ₹{price}\n"
+    text += f"\n**Total:** ₹{total}\n\nType /checkout to place order."
+    bot.send_message(chat_id, text, parse_mode='Markdown')
+
+@bot.message_handler(commands=['coupons'])
+def show_coupons(message):
+    text = (
+        "🎟 **BigBasket Ongoing Offers:**\n\n"
+        "1️⃣ **BBFIRST** - Flat ₹50 OFF\n"
+        "2️⃣ **BB20** - 20% OFF on total order\n"
+        "3️⃣ **FREEDEL** - Free Delivery\n\n"
+        "Aap inme se koi bhi ya apna alag coupon `/checkout` ke time laga sakte hain."
+    )
+    bot.send_message(message.chat.id, text, parse_mode='Markdown')
+
+@bot.message_handler(commands=['checkout'])
+def checkout_step1(message):
+    chat_id = message.chat.id
+    init_user(chat_id)
+    cart = users_db[chat_id]['cart']
+    
+    if not cart:
+        bot.send_message(chat_id, "🛒 Your cart is empty!")
+        return
+        
+    total = sum([PRODUCTS[item] * qty for item, qty in cart.items()])
+    msg = bot.send_message(chat_id, f"Total Bill: ₹{total}\n\n🎟 **Enter Coupon Code** (or type 'SKIP' if you don't have one):")
+    bot.register_next_step_handler(msg, process_coupon, total)
+
+def process_coupon(message, total):
+    chat_id = message.chat.id
+    code = message.text.strip().upper()
+    discount = 0
+    
+    if code in COUPONS:
+        if COUPONS[code]['type'] == 'flat':
+            discount = COUPONS[code]['value']
+        elif COUPONS[code]['type'] == 'percent':
+            discount = total * (COUPONS[code]['value'] / 100)
+        
+        total -= discount
+        bot.send_message(chat_id, f"✅ Coupon '{code}' Applied! Discount: ₹{discount}.\n**New Total:** ₹{total}", parse_mode='Markdown')
+    elif code != 'SKIP':
+        bot.send_message(chat_id, "❌ Invalid Coupon. Proceeding without discount.")
+
+    msg = bot.send_message(chat_id, "📍 **Please enter your delivery address:**", parse_mode='Markdown')
+    bot.register_next_step_handler(msg, process_address, total)
+
+def process_address(message, total):
+    chat_id = message.chat.id
+    users_db[chat_id]['address'] = message.text
+    
+    # Assigning random rider
+    rider_name = random.choice(["Raju", "Suresh", "Amit", "Vikram", "Abdul"])
+    rider_phone = "+919876543210" # Mock number
+    
+    users_db[chat_id]['order'] = {
+        'total': total,
+        'address': message.text,
+        'status': 'Packed & Out for Delivery',
+        'rider_name': rider_name,
+        'rider_phone': rider_phone
+    }
+    users_db[chat_id]['cart'] = {} # Empty the cart
+    
+    success_text = (
+        "🎉 **Order Placed Successfully!** 🎉\n\n"
+        f"💵 **Final Amount:** ₹{total}\n"
+        f"📍 **Address:** {message.text}\n"
+        f"🛵 **Rider Name:** {rider_name}\n\n"
+        "Use /rider to view rider details & call.\n"
+        "Use /cancel to cancel your order."
+    )
+    bot.send_message(chat_id, success_text, parse_mode='Markdown')
+
+@bot.message_handler(commands=['rider'])
+def rider_details(message):
+    chat_id = message.chat.id
+    init_user(chat_id)
+    order = users_db[chat_id].get('order')
+    
+    if not order:
+        bot.send_message(chat_id, "❌ You have no active orders.")
+        return
+        
+    markup = types.InlineKeyboardMarkup()
+    # Call Rider Button using URL scheme "tel:"
+    call_btn = types.InlineKeyboardButton("📞 Call Rider", url=f"tel:{order['rider_phone']}")
+    markup.add(call_btn)
+    
+    text = f"🛵 **Rider Details:**\n\n**Name:** {order['rider_name']}\n**Status:** {order['status']}"
+    bot.send_message(chat_id, text, reply_markup=markup, parse_mode='Markdown')
+
+@bot.message_handler(commands=['cancel'])
+def cancel_order(message):
+    chat_id = message.chat.id
+    init_user(chat_id)
+    
+    if users_db[chat_id].get('order'):
+        users_db[chat_id]['order'] = None
+        bot.send_message(chat_id, "✅ Your order has been cancelled successfully.")
+    else:
+        bot.send_message(chat_id, "❌ No active order to cancel.")
+
+@bot.message_handler(commands=['ask'])
+def ask_ai(message):
+    """AI feature using HuggingFace Router"""
+    chat_id = message.chat.id
+    init_user(chat_id)
+    
+    prompt = message.text.replace('/ask', '').strip()
+    if not prompt:
+        bot.send_message(chat_id, "Please ask something. Ex: `/ask benefits of eating apples`", parse_mode='Markdown')
+        return
+        
+    if not charge_app_fee(chat_id):
+        bot.send_message(chat_id, "❌ Aapke wallet mein ₹2 charge ke liye balance nahi hai.")
+        return
+
+    bot.send_message(chat_id, f"🤖 Thinking... (₹2 deducted. Wallet: ₹{users_db[chat_id]['wallet']})")
+    try:
+        response = get_ai_response(prompt)
+        bot.send_message(chat_id, response)
+    except Exception as e:
+        bot.send_message(chat_id, f"⚠️ AI Error: {str(e)}")
+
+# ================= Flask Web Server =================
+# Server run karna zaroori hai agar aap ise Replit / Render par host kar rahe hain.
+@app.route('/')
+def index():
+    return "BigBasket Telegram Bot is running successfully!"
+
+def run_web():
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)
+
+# ================= Main Execution =================
+if __name__ == "__main__":
+    print("Starting Web Server...")
+    threading.Thread(target=run_web).start()
+    
+    print("Starting Telegram Bot Polling...")
+    bot.infinity_polling()
